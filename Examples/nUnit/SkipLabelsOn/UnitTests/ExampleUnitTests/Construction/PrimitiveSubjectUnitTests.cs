@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using Moq;
 using Example.Construction;
-using System.Numerics;
 
 namespace UnitTests.Example.Construction
 {

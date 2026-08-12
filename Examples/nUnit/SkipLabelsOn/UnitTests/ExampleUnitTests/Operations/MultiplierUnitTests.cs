@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Example.Operations;
-using System.Numerics;
 
 namespace UnitTests.Example.Operations
 {
