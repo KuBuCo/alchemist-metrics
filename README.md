@@ -102,6 +102,10 @@ methods include `UnitTestID` comments or method-name matching.
 
 ## Regenerating Examples
 
+Use the .NET 10 SDK selected by `global.json` to install Alchemist and build
+the examples. The example projects target .NET 8. Running an older Alchemist
+package that targets .NET 8 also requires the .NET 8 runtime.
+
 Run:
 
 ```bash
