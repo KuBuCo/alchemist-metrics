@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Globalization;
 using BenchmarkRunner;
 using BenchmarkRunner.Models;
 
@@ -7,7 +9,18 @@ const string MissingValueMessage = "Missing value for {0}.";
 const string InvalidProfileMessage = "Profile must be small, medium or large.";
 const string InvalidFrameworkMessage = "Framework must be xunit, nunit or mstest.";
 const string InvalidModeMessage = "Mode must be skip, update or replace.";
+const string InvalidTargetFrameworkMessage = "Target framework must be net8.0 or net10.0.";
 const string MissingAlchemistMessage = "Unable to find alchemist, install kubuco.alchemist or input --alchemist <path>.";
+const int DefaultTimeoutSeconds = 900;
+const int MaxTimeoutSeconds = (int)(uint.MaxValue / 1_000);
+
+using var cancellation = new CancellationTokenSource();
+ConsoleCancelEventHandler cancelBenchmark = (_, eventArgs) =>
+{
+    eventArgs.Cancel = true;
+    cancellation.Cancel();
+};
+Console.CancelKeyPress += cancelBenchmark;
 
 try
 {
@@ -21,11 +34,18 @@ try
     var options = ParseOptions(args);
     var engine = new BenchmarkEngine(options);
     
-    await engine.RunAsync();
-
-    return 0;
+    return await engine.RunAsync(cancellation.Token);
 }
-
+catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+{
+    Console.Error.WriteLine("Benchmark cancelled.");
+    return 130;
+}
+catch (Win32Exception exception)
+{
+    Console.Error.WriteLine(exception.Message);
+    return 1;
+}
 catch (Exception exception) when (exception is ArgumentException or FileNotFoundException)
 {
     Console.Error.WriteLine(exception.Message);
@@ -34,6 +54,10 @@ catch (Exception exception) when (exception is ArgumentException or FileNotFound
     PrintUsage();
 
     return 1;
+}
+finally
+{
+    Console.CancelKeyPress -= cancelBenchmark;
 }
 
 static BenchmarkOptions ParseOptions(string[] args)
@@ -62,7 +86,8 @@ static BenchmarkOptions ParseOptions(string[] args)
             continue;
         }
 
-        if (argument is not ("--profile" or "--alchemist" or "--framework" or "--mode"))
+        if (argument is not ("--profile" or "--alchemist" or "--framework" or "--mode"
+            or "--target-framework" or "--timeout-seconds"))
         {
             throw new ArgumentException(string.Format(UnexpectedArgumentMessage, argument));
         }
@@ -90,12 +115,33 @@ static BenchmarkOptions ParseOptions(string[] args)
     var profile = ParseProfile(Get(values, "--profile") ?? "small");
     var framework = ParseFramework(Get(values, "--framework") ?? "xunit");
     var mode = ParseMode(Get(values, "--mode") ?? "replace");
+    var targetFramework = Get(values, "--target-framework") ?? "net8.0";
+    if (targetFramework is not ("net8.0" or "net10.0"))
+    {
+        throw new ArgumentException(InvalidTargetFrameworkMessage);
+    }
+
+    var timeoutSeconds = DefaultTimeoutSeconds;
+    var timeoutValue = Get(values, "--timeout-seconds");
+    if (timeoutValue is not null &&
+        (!int.TryParse(timeoutValue, NumberStyles.None, CultureInfo.InvariantCulture, out timeoutSeconds)
+         || timeoutSeconds is < 1 or > MaxTimeoutSeconds))
+    {
+        throw new ArgumentException($"Timeout seconds must be a whole number between 1 and {MaxTimeoutSeconds}.");
+    }
+
     var alchemist = Get(values, "--alchemist") ?? ResolveAlchemist();
+    if (alchemist.Contains(Path.DirectorySeparatorChar) || alchemist.Contains(Path.AltDirectorySeparatorChar))
+    {
+        alchemist = Path.GetFullPath(alchemist);
+    }
 
     return new BenchmarkOptions(profile,
         alchemist,
         framework,
         mode,
+        targetFramework,
+        timeoutSeconds,
         keepFixtures);
 }
 
@@ -157,15 +203,17 @@ static void PrintUsage()
 {
     Console.WriteLine("""
         Usage:
-          Scripts/RunBenchmarks.sh [options]
+          scripts/RunBenchmarks.sh [options]
 
         Options:
-          --profile <small|medium|large>   Benchmark size, defaults to small.
-          --framework <xunit|nunit|mstest> Test framework, defaults to xunit.
-          --mode <skip|update|replace>     Regeneration mode, defaults to replace.
-          --alchemist <path-or-command>    Alchemist executable, defaults to path lookup.
-          --keep-fixtures                  Keep benchmark projects.
-          --help                           Show this help text.
+          --profile <small|medium|large>      Benchmark size, defaults to small.
+          --framework <xunit|nunit|mstest>    Test framework, defaults to xunit.
+          --mode <skip|update|replace>        Regeneration mode, defaults to replace.
+          --target-framework <net8.0|net10.0> Target framework for the fixture, defaults to net8.0.
+          --timeout-seconds <seconds>         Alchemist time limit, defaults to 900 seconds.
+          --alchemist <path-or-command>       Alchemist executable, defaults to path lookup.
+          --keep-fixtures                     Keep benchmark projects.
+          --help                              Show this help text.
 
         """);
 }

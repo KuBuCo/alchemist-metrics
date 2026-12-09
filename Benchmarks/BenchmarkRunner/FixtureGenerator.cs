@@ -4,14 +4,16 @@ namespace BenchmarkRunner;
 
 internal static class FixtureGenerator
 {
-    public static string Create(string root, 
-        int projectCount, 
-        int methodCount)
+    public static string Create(
+        string root,
+        int projectCount,
+        int methodCount,
+        string targetFramework)
     {
         Directory.CreateDirectory(root);
         
         WriteSolution(root, projectCount);
-        WriteProjects(root, projectCount);
+        WriteProjects(root, projectCount, targetFramework);
         WriteSources(root, 
             projectCount, 
             methodCount);
@@ -67,7 +69,7 @@ internal static class FixtureGenerator
         }
     }
 
-    private static void WriteProjects(string root, int projectCount)
+    private static void WriteProjects(string root, int projectCount, string targetFramework)
     {
         for (var index = 0; index < projectCount; index++)
         {
@@ -87,7 +89,7 @@ internal static class FixtureGenerator
             var project = $"""
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
-                    <TargetFramework>net8.0</TargetFramework>
+                    <TargetFramework>{targetFramework}</TargetFramework>
                     <ImplicitUsings>enable</ImplicitUsings>
                     <Nullable>enable</Nullable>
                   </PropertyGroup>

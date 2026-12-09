@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,6 +9,8 @@ namespace BenchmarkRunner;
 
 internal sealed class BenchmarkEngine(BenchmarkOptions options)
 {
+    private const int VersionTimeoutSeconds = 30;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -15,61 +18,65 @@ internal sealed class BenchmarkEngine(BenchmarkOptions options)
         Converters = { new JsonStringEnumConverter() }
     };
 
-    private readonly string _fixtureRoot = Path.Combine(Path.GetTempPath(), $"alchemist-benchmarks-{Environment.ProcessId}");
-
-    public async Task RunAsync(CancellationToken cancellationToken = default)
+    public async Task<int> RunAsync(CancellationToken cancellationToken = default)
     {
-        Directory.CreateDirectory(_fixtureRoot);
-        
-        var report = new BenchmarkReport
-        {
-            StartedAt = DateTimeOffset.UtcNow,
-            CompletedAt = DateTimeOffset.UtcNow,
-            Profile = options.Profile,
-            AlchemistVersion = await ReadVersionAsync(options.AlchemistCommand, cancellationToken),
-            DotnetVersion = await ReadVersionAsync("dotnet", cancellationToken),
-            Results = []
-        };
+        var fixtureRoot = Directory.CreateTempSubdirectory("alchemist-benchmarks-").FullName;
 
         try
         {
-            var workload = CreateWorkload(options, report.StartedAt);
-            
+            var startedAt = DateTimeOffset.UtcNow;
+            var workload = CreateWorkload(options, startedAt);
             Console.WriteLine(workload.Scenario);
-            
-            report.Results.Add(await RunWorkloadAsync(workload, cancellationToken));
 
+            var workingDirectory = Path.Combine(fixtureRoot, workload.Scenario);
+            var solution = FixtureGenerator.Create(workingDirectory,
+                workload.ProjectCount,
+                workload.MethodCount,
+                options.TargetFramework);
+
+            var report = new BenchmarkReport
+            {
+                StartedAt = startedAt,
+                CompletedAt = startedAt,
+                Profile = options.Profile,
+                TargetFramework = options.TargetFramework,
+                AlchemistVersion = await ReadVersionAsync(options.AlchemistCommand, workingDirectory, cancellationToken),
+                DotnetVersion = await ReadVersionAsync("dotnet", workingDirectory, cancellationToken),
+                RunnerRuntime = RuntimeInformation.FrameworkDescription,
+                Results = []
+            };
+
+            var process = await RunAlchemistAsync(solution,
+                workload.Framework,
+                workload.Mode,
+                workload.Labels,
+                cancellationToken);
+
+            if (process.TimedOut)
+            {
+                Console.Error.WriteLine($"Alchemist exceeded the {options.TimeoutSeconds}-second time limit.");
+            }
+            else if (process.ExitCode != 0)
+            {
+                Console.Error.WriteLine($"Alchemist exited with code {process.ExitCode}.");
+                if (!string.IsNullOrWhiteSpace(process.StandardOutput)) Console.Error.WriteLine(process.StandardOutput.TrimEnd());
+                if (!string.IsNullOrWhiteSpace(process.StandardError)) Console.Error.WriteLine(process.StandardError.TrimEnd());
+            }
+
+            report.Results.Add(CreateResult(workload, process));
             report.CompletedAt = DateTimeOffset.UtcNow;
-            
             await WriteReportAsync(report, cancellationToken);
+
+            return process.ExitCode;
         }
-        
         finally
         {
-            if (options.KeepFixtures) Console.WriteLine($"Fixtures retained at {_fixtureRoot}.");
-            
-            else if (Directory.Exists(_fixtureRoot)) Directory.Delete(_fixtureRoot, recursive: true);
+            if (options.KeepFixtures) Console.WriteLine($"Fixtures retained at {fixtureRoot}.");
+            else if (Directory.Exists(fixtureRoot)) Directory.Delete(fixtureRoot, recursive: true);
         }
     }
 
-    private async Task<BenchmarkResult> RunWorkloadAsync(Workload workload, CancellationToken cancellationToken)
-    {
-        var root = Path.Combine(_fixtureRoot, workload.Scenario);
-        
-        Directory.CreateDirectory(root);
-        
-        var solution = FixtureGenerator.Create(root, 
-            workload.ProjectCount, 
-            workload.MethodCount);
-        
-        var process = await RunAlchemistAsync(solution, 
-            workload.Framework, workload.Mode, 
-            workload.Labels, cancellationToken);
-
-        return CreateResult(workload, process);
-    }
-
-    private Task<(int ExitCode, TimeSpan Elapsed, string StandardOutput, string StandardError)> RunAlchemistAsync(string solution,
+    private Task<ProcessResult> RunAlchemistAsync(string solution,
         UnitTestFramework framework,
         RegenerationMode mode,
         bool labels,
@@ -82,16 +89,10 @@ internal sealed class BenchmarkEngine(BenchmarkOptions options)
                     "--regeneration.labels", labels.ToString().ToLowerInvariant()
                 ],
                 Path.GetDirectoryName(solution)!,
+                options.TimeoutSeconds,
                 cancellationToken);
 
-    private static BenchmarkResult CreateResult(Workload workload,
-        (
-            int ExitCode, 
-            TimeSpan Elapsed, 
-            string StandardOutput, 
-            string StandardError
-        ) 
-        process)
+    private static BenchmarkResult CreateResult(Workload workload, ProcessResult process)
             => new()
             {
                 Scenario = workload.Scenario,
@@ -101,10 +102,11 @@ internal sealed class BenchmarkEngine(BenchmarkOptions options)
                 ProjectCount = workload.ProjectCount,
                 MethodCount = workload.MethodCount,
                 ElapsedMilliseconds = process.Elapsed.TotalMilliseconds,
-                MethodsPerSecond = process.Elapsed.TotalSeconds <= 0 
+                MethodsPerSecond = process.ExitCode != 0 || process.Elapsed <= TimeSpan.Zero
                     ? 0 
                     : workload.MethodCount / process.Elapsed.TotalSeconds,
-                ExitCode = process.ExitCode
+                ExitCode = process.ExitCode,
+                TimedOut = process.TimedOut
             };
 
     private async Task WriteReportAsync(BenchmarkReport report, CancellationToken cancellationToken)
@@ -114,7 +116,7 @@ internal sealed class BenchmarkEngine(BenchmarkOptions options)
             "Results", 
             date));
         
-        var stem = $"benchmark-{FormatProfile(report.Profile)}-{FormatTimestamp(report.StartedAt)}";
+        var stem = $"benchmark-{report.Results[0].Scenario}";
         var jsonPath = Path.Combine(outputDirectory, $"{stem}.json");
         var csvPath = Path.Combine(outputDirectory, $"{stem}.csv");
 
@@ -137,7 +139,8 @@ internal sealed class BenchmarkEngine(BenchmarkOptions options)
     {
         var csv = new StringBuilder();
         
-        csv.AppendLine("scenario,framework,mode,labels,projects,methods,elapsedMilliseconds,methodsPerSecond,exitCode");
+        csv.AppendLine("scenario,framework,mode,labels,projects,methods,elapsedMilliseconds,methodsPerSecond,exitCode," +
+            "targetFramework,dotnetVersion,runnerRuntime,alchemistVersion,timedOut");
 
         foreach (var result in report.Results)
         {
@@ -150,7 +153,12 @@ internal sealed class BenchmarkEngine(BenchmarkOptions options)
                 result.MethodCount,
                 Format(result.ElapsedMilliseconds),
                 Format(result.MethodsPerSecond),
-                result.ExitCode));
+                result.ExitCode,
+                Escape(report.TargetFramework),
+                Escape(report.DotnetVersion),
+                Escape(report.RunnerRuntime),
+                Escape(report.AlchemistVersion),
+                result.TimedOut));
         }
 
         return csv.ToString();
@@ -159,7 +167,7 @@ internal sealed class BenchmarkEngine(BenchmarkOptions options)
     private static Workload CreateWorkload(BenchmarkOptions options, DateTimeOffset startedAt)
     {
         var (projects, methods) = ProfileSize(options.Profile);
-        var scenario = $"{FormatProfile(options.Profile)}-{FormatTimestamp(startedAt)}";
+        var scenario = $"{FormatProfile(options.Profile)}-{options.TargetFramework}-{FormatTimestamp(startedAt)}-{Environment.ProcessId}";
 
         return new Workload(scenario,
             options.Framework,
@@ -178,15 +186,19 @@ internal sealed class BenchmarkEngine(BenchmarkOptions options)
             _ => throw new ArgumentOutOfRangeException(nameof(profile), profile, "Unknown benchmark profile.")
         };
 
-    private static async Task<string> ReadVersionAsync(string command, CancellationToken cancellationToken)
+    private static async Task<string> ReadVersionAsync(string command,
+        string workingDirectory,
+        CancellationToken cancellationToken)
     {
         try
         {
             var result = await ProcessRunner.RunAsync(command, 
                 ["--version"], 
-                Directory.GetCurrentDirectory(), 
+                workingDirectory,
+                VersionTimeoutSeconds,
                 cancellationToken);
-            
+            if (result.TimedOut) return "Unavailable: version command timed out.";
+
             var version = result.StandardOutput.Trim();
 
             if (version.Length == 0) version = result.StandardError.Trim();
@@ -214,7 +226,7 @@ internal sealed class BenchmarkEngine(BenchmarkOptions options)
         profile.ToString().ToLowerInvariant();
 
     private static string FormatTimestamp(DateTimeOffset value) =>
-        value.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        value.ToString("yyyyMMdd-HHmmssfff", CultureInfo.InvariantCulture);
 
     private static string FormatDate(DateTimeOffset value) =>
         value.ToString("ddMMyyyy", CultureInfo.InvariantCulture);

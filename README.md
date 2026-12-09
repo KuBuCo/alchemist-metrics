@@ -159,11 +159,13 @@ private source, package-feed credential or private-repository token.
 
 ## Benchmarks
 
-The end-to-end benchmark runner measures one generated solution at a selected
-size, unit test framework and regeneration mode:
+The .NET 10 benchmark runner measures Alchemist on a generated solution at a
+selected size, target framework, unit test framework, and regeneration mode.
+The fixture targets .NET 8 by default.
 
 ```bash
 scripts/RunBenchmarks.sh --profile small
+scripts/RunBenchmarks.sh --profile small --target-framework net10.0
 ```
 
 See [`Benchmarks/README.md`](Benchmarks/README.md) for the profile sizes and

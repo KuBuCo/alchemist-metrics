@@ -11,4 +11,5 @@ internal sealed class BenchmarkResult
     public required double ElapsedMilliseconds { get; init; }
     public required double MethodsPerSecond { get; init; }
     public required int ExitCode { get; init; }
+    public required bool TimedOut { get; init; }
 }
